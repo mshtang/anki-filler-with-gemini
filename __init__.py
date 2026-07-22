@@ -2,11 +2,41 @@ import json
 import urllib.request
 import urllib.error
 import os
+import logging
 from aqt import mw, gui_hooks
 from aqt.utils import showInfo, showWarning, tooltip
 from aqt.qt import *
 from aqt.editor import Editor
 from aqt.operations import QueryOp
+
+ADDON_DIR = os.path.dirname(__file__)
+LOG_PATH = os.path.join(ADDON_DIR, "gemini_addon.log")
+
+NOTE_TYPE_NAME = "German Sentence"
+
+logger = logging.getLogger("gemini_german_addon")
+logger.setLevel(logging.DEBUG)
+
+if not logger.handlers:
+    old_log_path = LOG_PATH + ".old"
+    try:
+        if os.path.exists(LOG_PATH):
+            if os.path.exists(old_log_path):
+                os.remove(old_log_path)
+            os.rename(LOG_PATH, old_log_path)
+    except OSError:
+        # Best-effort: if rotation fails for any reason (e.g. file locked),
+        # just fall through and let the FileHandler below start a fresh file
+        # anyway rather than blocking add-on load.
+        pass
+
+    file_handler = logging.FileHandler(LOG_PATH, mode="w", encoding="utf-8")
+    file_handler.setLevel(logging.DEBUG)
+    formatter = logging.Formatter(
+        "%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
+    )
+    file_handler.setFormatter(formatter)
+    logger.addHandler(file_handler)
 
 # -----------------------------------------------------------------------------
 # CONFIGURATION MANAGER
@@ -17,6 +47,56 @@ def get_config():
 
 def write_config(conf):
     mw.addonManager.writeConfig(__name__, conf)
+
+import re as _re
+
+_QUOTE_PAIRS = [
+    ("»", "«"),
+    ("„", "\u201c"),  # „ ... " (German low-high double quotes)
+]
+
+_EDGE_PUNCT_CLASS = r"[\s.,;:!?\-–—'\"«»„\u201c\u2018\u2019]"
+_LEADING_PUNCT = _re.compile(r"^" + _EDGE_PUNCT_CLASS + r"+")
+_TRAILING_PUNCT = _re.compile(_EDGE_PUNCT_CLASS + r"+$")
+_LETTER = _re.compile(r"[^\W\d_]", _re.UNICODE)  # any Unicode letter
+
+
+def clean_context(text):
+    if not text:
+        return text
+
+    orphan_positions = set()
+
+    for opener, closer in _QUOTE_PAIRS:
+        stack = []
+        for i, ch in enumerate(text):
+            if ch == opener:
+                stack.append(i)
+            elif ch == closer:
+                if stack:
+                    stack.pop()  # matched pair, keep both
+                else:
+                    orphan_positions.add(i)  # closer with nothing open: orphan
+        orphan_positions.update(stack)
+
+    if not orphan_positions:
+        return text.strip()
+    
+    letter_matches = list(_LETTER.finditer(text))
+    first_letter_idx = letter_matches[0].start() if letter_matches else len(text)
+    last_letter_idx = letter_matches[-1].start() if letter_matches else -1
+
+    leading_has_orphan = any(i < first_letter_idx for i in orphan_positions)
+    trailing_has_orphan = any(i > last_letter_idx for i in orphan_positions)
+
+    cleaned = "".join(ch for i, ch in enumerate(text) if i not in orphan_positions)
+
+    if leading_has_orphan:
+        cleaned = _LEADING_PUNCT.sub("", cleaned)
+    if trailing_has_orphan:
+        cleaned = _TRAILING_PUNCT.sub("", cleaned)
+
+    return cleaned.strip()
 
 # -----------------------------------------------------------------------------
 # ICON GENERATION
@@ -37,39 +117,91 @@ def ensure_icon_exists():
 # GEMINI API CLIENT (Background Safe)
 # -----------------------------------------------------------------------------
 
-def call_gemini(prompt, model_name, api_key):
+def call_gemini(prompt, model_name, api_key, max_output_tokens=None):
     """
     Calls the Google Gemini API with the given prompt.
+
+    max_output_tokens: if not set, the API falls back to the model's own
+    default cap, which varies by model and isn't visible to us -- this is
+    what caused silent truncation on large batches previously. Passing an
+    explicit value here means we know our real ceiling instead of guessing.
+    Check the current docs for your specific model's actual maximum, since
+    this varies and can change: https://ai.google.dev/gemini-api/docs/models
     """
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
     
     headers = {
         "Content-Type": "application/json"
     }
-    
+
+    generation_config = {"responseMimeType": "application/json"}
+    if max_output_tokens:
+        generation_config["maxOutputTokens"] = max_output_tokens
+
     data = {
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"responseMimeType": "application/json"}
+        "generationConfig": generation_config
     }
-    
+
+    logger.debug(
+        f"Calling Gemini model='{model_name}', prompt_len={len(prompt)}, "
+        f"max_output_tokens={max_output_tokens}"
+    )
+
     try:
         req = urllib.request.Request(url, data=json.dumps(data).encode('utf-8'), headers=headers, method='POST')
         with urllib.request.urlopen(req) as response:
             result = json.loads(response.read().decode('utf-8'))
-            
+
             candidates = result.get('candidates', [])
-            if not candidates: return None
-            
+            if not candidates:
+                logger.warning(f"No candidates in Gemini response. Full response: {result}")
+                return None
+
+            finish_reason = candidates[0].get('finishReason')
+            if finish_reason == 'MAX_TOKENS':
+                logger.error(
+                    f"Gemini response was TRUNCATED (finishReason=MAX_TOKENS). "
+                    f"max_output_tokens was {max_output_tokens}. The batch/prompt "
+                    f"was too large for this call -- reduce batch size or raise "
+                    f"max_output_tokens."
+                )
+                raise Exception(
+                    "Response truncated by model's output token limit (finishReason=MAX_TOKENS). "
+                    "Batch was too large for one call."
+                )
+
             content_parts = candidates[0].get('content', {}).get('parts', [])
-            if not content_parts: return None
-                
+            if not content_parts:
+                logger.warning(f"No content parts in Gemini candidate. Full candidate: {candidates[0]}")
+                return None
+
             raw_text = content_parts[0].get('text', '')
             raw_text = raw_text.replace("```json", "").replace("```", "").strip()
-            
-            return json.loads(raw_text)
-            
+
+            try:
+                return json.loads(raw_text)
+            except json.JSONDecodeError as je:
+                logger.error(
+                    f"JSON parse failed: {je}. Raw text from model (first 1000 chars): {raw_text[:1000]}"
+                )
+                raise Exception(f"Could not parse model output as JSON: {je}")
+
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read().decode('utf-8')
+        except Exception:
+            pass
+        logger.error(f"HTTPError {e.code} calling Gemini: {body[:1000]}")
+        raise Exception(f"API HTTP Error {e.code}: {body[:300]}")
+
+    except urllib.error.URLError as e:
+        logger.error(f"URLError calling Gemini: {e.reason}")
+        raise Exception(f"Network error reaching Gemini API: {e.reason}")
+
     except Exception as e:
-        # Re-raise to be caught by the background op handler
+        logger.error(f"Unexpected error calling Gemini: {e}")
         raise Exception(f"API Error: {e}")
 
 # -----------------------------------------------------------------------------
@@ -77,18 +209,21 @@ def call_gemini(prompt, model_name, api_key):
 # -----------------------------------------------------------------------------
 
 def build_prompt_for_note_data(context, core_word, config):
-    """
-    Helper to create the text prompt from raw strings (thread-safe).
-    Does NOT access note object directly.
-    """
     if not context.strip():
+        logger.warning("build_prompt_for_note_data called with empty context; skipping.")
         return None
 
     if core_word.strip():
         prompt_template = config.get("prompt_core_word")
+        if not prompt_template:
+            logger.error("Config key 'prompt_core_word' is missing or empty.")
+            return None
         return prompt_template.replace("{context}", context).replace("{core_word}", core_word)
     else:
         prompt_template = config.get("prompt_no_core_word")
+        if not prompt_template:
+            logger.error("Config key 'prompt_no_core_word' is missing or empty.")
+            return None
         return prompt_template.replace("{context}", context)
 
 # -----------------------------------------------------------------------------
@@ -100,36 +235,54 @@ def on_editor_btn_click(editor):
     api_key = config.get("api_key")
 
     if not api_key:
+        logger.warning("Editor button clicked but no API key configured.")
         showWarning("Please configure your Gemini API Key first.")
         return
 
     note = editor.note
-    if not note or note.note_type()['name'] != "German":
-        tooltip("Not a 'German' note type.")
+    if not note or note.note_type()['name'] != NOTE_TYPE_NAME:
+        logger.debug(f"Editor button clicked on non-'{NOTE_TYPE_NAME}' note type: {note.note_type()['name'] if note else None}")
+        tooltip(f"Not a '{NOTE_TYPE_NAME}' note type.")
         return
 
-    # 1. Extract data needed for background thread
-    # We must NOT pass the 'note' object to the background thread (Qt safety)
-    context = note['Context']
+    raw_context = note['Context']
     core_word = note['CoreWord']
     model_name = config.get("model")
 
-    # 2. Define Background Operation
-    # Argument is 'col', but we don't use it here.
-    def background_op(col):
-        prompt = build_prompt_for_note_data(context, core_word, config)
-        if not prompt:
-            return None # Nothing to do
-        
-        return call_gemini(prompt, model_name, api_key)
+    clean_ctx = clean_context(raw_context)
+    context_unchanged = (raw_context.strip() == clean_ctx)
 
-    # 3. Define Success Handler (Main Thread)
+    logger.debug(
+        f"Processing single note nid={note.id}, core_word='{core_word}', "
+        f"context_unchanged={context_unchanged}"
+    )
+
+    def background_op(col):
+        prompt = build_prompt_for_note_data(clean_ctx, core_word, config)
+        if not prompt:
+            return None
+        
+        return call_gemini(prompt, model_name, api_key, max_output_tokens=65536)
+
     def on_success(result):
         if not result:
+            logger.warning(f"Empty/None result for nid={note.id}.")
             tooltip("Gemini couldn't process this note (Empty context?).")
             return
-        
+
         updated = False
+
+        if 'CleanContext' in note:
+            note['CleanContext'] = clean_ctx
+            if context_unchanged:
+                note['Context'] = ""
+            updated = True
+        else:
+            logger.warning(
+                f"Note type '{NOTE_TYPE_NAME}' has no 'CleanContext' field. "
+                f"Add it via Tools > Manage Note Types > {NOTE_TYPE_NAME} > Fields."
+            )
+
         if 'Usage' in result: 
             note['Usage'] = result['Usage']
             updated = True
@@ -139,19 +292,29 @@ def on_editor_btn_click(editor):
         if 'Translation' in result: 
             note['Translation'] = result['Translation']
             updated = True
-        
+
+        missing_keys = [k for k in ('Usage', 'UsageNotes', 'Translation') if k not in result]
+        if missing_keys:
+            logger.warning(f"Model response for nid={note.id} was missing keys: {missing_keys}. Full response: {result}")
+
         if updated:
+            mw.col.update_note(note)
             editor.loadNoteKeepingFocus()
             tooltip("Fields filled by Gemini!")
+        else:
+            logger.warning(f"No recognized keys in model response for nid={note.id}. Full response: {result}")
 
-    # 4. Helper to trigger Op after save
+    def on_failure(exc):
+        logger.error(f"Failed processing nid={note.id}: {exc}")
+        showWarning(f"Gemini request failed:\n\n{exc}\n\nSee gemini_addon.log in the add-on folder for details.")
+
     def on_save_completed():
         op = QueryOp(
             parent=editor.parentWindow,
             op=background_op,
             success=on_success
         )
-        # with_progress shows a blocking progress dialog
+        op.failure(on_failure)
         op.with_progress("Gemini is thinking...").run_in_background()
 
     editor.saveNow(on_save_completed)
@@ -178,92 +341,216 @@ def process_notes(browser, nids):
     config = get_config()
     api_key = config.get("api_key")
     if not api_key:
+        logger.warning("Batch process triggered but no API key configured.")
         showWarning("Configure API Key first.")
         return
     
     model_name = config.get("model")
-    BATCH_SIZE = 5
+    BATCH_SIZE = 100
+    
+    CONTEXT_LENGTH_WARN_THRESHOLD = 2000  # characters
 
-    # 1. Prepare Data (Main Thread)
-    # Extract only what we need to avoid accessing 'note' in background
     notes_data = []
+    skipped_wrong_type = 0
     for nid in nids:
         note = mw.col.get_note(nid)
-        # Use simple dictionary access to verify note type
-        if note.note_type()['name'] == "German":
+        if note.note_type()['name'] == NOTE_TYPE_NAME:
+            raw_context = note['Context']
+
+            if len(raw_context) > CONTEXT_LENGTH_WARN_THRESHOLD:
+                logger.warning(
+                    f"nid={nid}: Context field is {len(raw_context)} chars, far longer than a "
+                    f"typical sentence (>{CONTEXT_LENGTH_WARN_THRESHOLD}). Likely an extraction "
+                    f"glitch grabbing far more text than intended -- worth checking this note "
+                    f"manually. First 200 chars: {raw_context[:200]!r}"
+                )
+
+            clean_ctx = clean_context(raw_context)
             notes_data.append({
                 "nid": nid,
-                "context": note['Context'],
+                "context": raw_context,
+                "clean_context": clean_ctx,
+                "context_unchanged": (raw_context.strip() == clean_ctx),
                 "core_word": note['CoreWord']
             })
+        else:
+            skipped_wrong_type += 1
+
+    if skipped_wrong_type:
+        logger.debug(f"Skipped {skipped_wrong_type} selected notes that are not '{NOTE_TYPE_NAME}' note type.")
 
     if not notes_data:
-        tooltip("No 'German' notes selected.")
+        logger.warning(f"Batch process: no '{NOTE_TYPE_NAME}' notes found in selection.")
+        tooltip(f"No '{NOTE_TYPE_NAME}' notes selected.")
         return
 
-    # 2. Background Operation
-    # IMPORTANT: The first argument passed by QueryOp is the Collection object (col).
-    # We must not try to call it like a function.
+    notes_data_by_nid = {item["nid"]: item for item in notes_data}
+
+    logger.debug(f"Starting batch process for {len(notes_data)} notes, model='{model_name}', batch_size={BATCH_SIZE}")
+
     def background_op(col):
         results = []
         errors = 0
+        cancelled = False
         total_batches = (len(notes_data) + BATCH_SIZE - 1) // BATCH_SIZE
-        
-        for i in range(0, len(notes_data), BATCH_SIZE):
-            chunk = notes_data[i : i + BATCH_SIZE]
-            
-            # Update progress label on the main thread safely
-            current_batch = i // BATCH_SIZE + 1
-            label = f"Processing batch {current_batch}/{total_batches}..."
-            mw.taskman.run_on_main(lambda: mw.progress.update(label=label))
 
-            # Prepare Batch Prompt
+        MAX_OUTPUT_TOKENS = 65536
+
+        def build_chunk_prompt(chunk):
+            """Builds the batch prompt for a chunk, returns (prompt, included_nids)."""
             batch_prompt = (
                 "You are a helpful assistant processing a batch of flashcards.\n"
-                "OUTPUT FORMAT: Return a single JSON ARRAY containing exactly one JSON object for each input, in order.\n"
+                "Each item below is tagged with an 'id'. For each item, produce one JSON object "
+                "with an 'id' field matching the item's id, plus the requested fields.\n"
+                "OUTPUT FORMAT: Return a single JSON ARRAY of these objects. The array does not "
+                "need to preserve input order, but every object MUST include the correct 'id'.\n"
+                "The source sentences may be from dialogue-heavy fiction and contain quoted "
+                "speech. Any literal double-quote character that appears inside a JSON string value "
+                "(e.g. quoted dialogue within a Translation) MUST be escaped as \\\" -- this is required "
+                "for valid JSON and is a common source of errors, so double check it carefully to make sure the json is **valid**.\n"
                 "Do not output markdown.\n\n"
             )
-            
-            chunk_prompts = []
+            included_nids = []
             for item in chunk:
-                p = build_prompt_for_note_data(item['context'], item['core_word'], config)
-                chunk_prompts.append(p)
-                
-            for idx, p in enumerate(chunk_prompts):
-                if p: batch_prompt += f"--- ITEM {idx} ---\n{p}\n\n"
-
-            try:
-                # API Call
-                response = call_gemini(batch_prompt, model_name, api_key)
-                
-                # Match results to NIDs
-                if isinstance(response, list):
-                    for idx, res_item in enumerate(response):
-                        if idx < len(chunk) and isinstance(res_item, dict):
-                            results.append({
-                                "nid": chunk[idx]["nid"],
-                                "data": res_item
-                            })
+                p = build_prompt_for_note_data(item['clean_context'], item['core_word'], config)
+                if p:
+                    batch_prompt += f"--- ITEM id={item['nid']} ---\n{p}\n\n"
+                    included_nids.append(item['nid'])
                 else:
-                    errors += len(chunk)
-            except Exception as e:
-                print(f"Batch failed: {e}")
-                errors += len(chunk)
+                    logger.warning(f"nid={item['nid']}: skipped (empty context), not sent to model.")
+            return batch_prompt, included_nids
 
-        return {"results": results, "errors": errors}
+        def process_chunk(chunk, depth=0):
+            indent = "  " * depth
+            batch_prompt, included_nids = build_chunk_prompt(chunk)
 
-    # 3. Success Handler (Main Thread)
+            if not included_nids:
+                return [], 0
+
+            SAME_SIZE_ATTEMPTS = 2
+            last_exception = None
+
+            for attempt in range(1, SAME_SIZE_ATTEMPTS + 1):
+                try:
+                    response = call_gemini(batch_prompt, model_name, api_key, max_output_tokens=MAX_OUTPUT_TOKENS)
+
+                    if not isinstance(response, list):
+                        raise Exception(
+                            f"Expected a JSON array, got type {type(response).__name__}. "
+                            f"Raw value: {str(response)[:500]}"
+                        )
+
+                    if len(response) != len(included_nids):
+                        logger.warning(
+                            f"{indent}Chunk of {len(chunk)}: sent {len(included_nids)} items, "
+                            f"got {len(response)} back. Matching by id; unmatched items will be skipped."
+                        )
+
+                    included_nid_set = set(included_nids)
+                    matched_nids = set()
+                    chunk_results = []
+                    chunk_errors = 0
+                    for res_item in response:
+                        if not isinstance(res_item, dict):
+                            logger.warning(f"{indent}Response item was not a dict: {res_item!r}")
+                            continue
+
+                        res_id = res_item.get('id')
+                        matched_nid = None
+                        for nid in included_nid_set:
+                            if str(nid) == str(res_id):
+                                matched_nid = nid
+                                break
+
+                        if matched_nid is None:
+                            logger.warning(f"{indent}Response item had unrecognized id={res_id!r}, discarding: {res_item}")
+                            chunk_errors += 1
+                            continue
+
+                        chunk_results.append({"nid": matched_nid, "data": res_item})
+                        matched_nids.add(matched_nid)
+
+                    unmatched = included_nid_set - matched_nids
+                    if unmatched:
+                        logger.warning(f"{indent}No response received for nids {unmatched}.")
+                        chunk_errors += len(unmatched)
+
+                    return chunk_results, chunk_errors
+
+                except Exception as e:
+                    last_exception = e
+                    if attempt < SAME_SIZE_ATTEMPTS:
+                        logger.warning(
+                            f"{indent}Chunk of {len(chunk)} failed on attempt {attempt}/{SAME_SIZE_ATTEMPTS} "
+                            f"({e}); retrying same chunk once before splitting."
+                        )
+
+            e = last_exception
+            if len(chunk) <= 1:
+                nid = chunk[0]['nid']
+                context_len = len(chunk[0]['clean_context'])
+                logger.error(
+                    f"{indent}nid={nid} failed even alone after {SAME_SIZE_ATTEMPTS} attempts "
+                    f"(context length {context_len} chars): {e}. This note likely needs manual "
+                    f"attention (e.g. its Context is too long, or content triggered a model error)."
+                )
+                return [], len(included_nids)
+
+            logger.warning(
+                f"{indent}Chunk of {len(chunk)} failed after {SAME_SIZE_ATTEMPTS} attempts ({e}); "
+                f"splitting into two halves and retrying."
+            )
+            mid = len(chunk) // 2
+            left_results, left_errors = process_chunk(chunk[:mid], depth + 1)
+            right_results, right_errors = process_chunk(chunk[mid:], depth + 1)
+            return left_results + right_results, left_errors + right_errors
+
+        for i in range(0, len(notes_data), BATCH_SIZE):
+            if mw.progress.want_cancel():
+                logger.debug(f"Batch processing cancelled by user after {i} of {len(notes_data)} notes.")
+                cancelled = True
+                break
+
+            chunk = notes_data[i : i + BATCH_SIZE]
+            
+            current_batch = i // BATCH_SIZE + 1
+            label = f"Processing batch {current_batch}/{total_batches}..."
+            mw.taskman.run_on_main(lambda label=label: mw.progress.update(label=label))
+
+            chunk_results, chunk_errors = process_chunk(chunk)
+            results.extend(chunk_results)
+            errors += chunk_errors
+
+        return {"results": results, "errors": errors, "cancelled": cancelled}
+
     def on_success(return_value):
         results = return_value["results"]
         errors = return_value["errors"]
+        cancelled = return_value.get("cancelled", False)
         
         updated_count = 0
+        failed_writes = 0
         for item in results:
             try:
                 note = mw.col.get_note(item["nid"])
                 data = item["data"]
-                
+
                 changed = False
+                
+                prep_info = notes_data_by_nid.get(item["nid"])
+                if prep_info is not None:
+                    if 'CleanContext' in note:
+                        note['CleanContext'] = prep_info['clean_context']
+                        if prep_info['context_unchanged']:
+                            note['Context'] = ""
+                        changed = True
+                    else:
+                        logger.warning(
+                            f"nid={item['nid']}: note type '{NOTE_TYPE_NAME}' has no 'CleanContext' field."
+                        )
+                else:
+                    logger.warning(f"nid={item['nid']}: no prep info found; skipping Context/CleanContext update.")
+
                 if 'Usage' in data: 
                     note['Usage'] = data['Usage']
                     changed = True
@@ -277,18 +564,29 @@ def process_notes(browser, nids):
                 if changed:
                     mw.col.update_note(note)
                     updated_count += 1
-            except:
-                pass # Note might have been deleted
+                else:
+                    logger.warning(f"nid={item['nid']}: no recognized keys in response data: {data}")
+            except Exception as e:
+                failed_writes += 1
+                logger.error(f"Failed to write result for nid={item.get('nid')}: {e}")
 
-        tooltip(f"Finished: {updated_count} updated, {errors} failed.")
+        logger.debug(
+            f"Batch process finished: {updated_count} updated, {errors} API-level errors, "
+            f"{failed_writes} write-level errors, cancelled={cancelled}."
+        )
+        if cancelled:
+            tooltip(f"Cancelled. {updated_count} updated before stopping, {errors} failed.")
+        else:
+            tooltip(f"Finished: {updated_count} updated, {errors} failed.")
         
-        # mw.reset() causes the main window to steal focus.
-        # Use mw.requireReset() to schedule an update for the main window later.
         mw.requireReset()
         
-        # Explicitly refresh just the Browser to show changes immediately
         if browser:
             browser.model.reset()
+
+    def on_failure(exc):
+        logger.error(f"Batch process failed at the top level: {exc}")
+        showWarning(f"Batch processing failed:\n\n{exc}\n\nSee gemini_addon.log in the add-on folder for details.")
 
     # 4. Run
     op = QueryOp(
@@ -296,6 +594,7 @@ def process_notes(browser, nids):
         op=background_op,
         success=on_success
     )
+    op.failure(on_failure)
     op.with_progress("Processing notes with Gemini...").run_in_background()
 
 # -----------------------------------------------------------------------------
@@ -345,6 +644,7 @@ class ConfigDialog(QDialog):
         self.conf["prompt_core_word"] = self.prompt_core_edit.toPlainText()
         self.conf["prompt_no_core_word"] = self.prompt_no_core_edit.toPlainText()
         write_config(self.conf)
+        logger.debug("Config updated via settings dialog.")
         super().accept()
 
 def open_settings():
@@ -355,7 +655,6 @@ def on_browser_context_menu(browser, menu):
     nids = browser.selectedNotes()
     if not nids: return
     action = menu.addAction("Fill German Fields with Gemini")
-    # Using a safe lambda to avoid passing the 'triggered' boolean to process_notes
     action.triggered.connect(lambda _, b=browser, n=nids: process_notes(b, n))
 
 # Hooks
@@ -365,3 +664,5 @@ mw.form.menuTools.addAction(action)
 
 gui_hooks.browser_will_show_context_menu.append(on_browser_context_menu)
 gui_hooks.editor_did_init_buttons.append(add_editor_button)
+
+logger.debug("Gemini German add-on loaded.")
