@@ -1,9 +1,12 @@
 # Fill German notes with Gemini
 
-- `api_key`: Gemini API key. Required before making requests.
-- `model`: Gemini model name. Default is `gemini-2.5-flash-preview-09-2025`.
-- `prompt_core_word`: Base instructions sent to the LLM. The add-on substitutes `{context}` and `{core_word}` and returns JSON with `Usage`, `UsageNotes`, and `Translation`.
-- `prompt_no_core_word`: Base instructions sent to the LLM. The add-on substitutes `{context}` only and returns JSON with `Usage`, `UsageNotes`, and `Translation`.
+- `provider`: Which LLM backend is active. Either `gemini` or `openrouter`. Default is `gemini`.
+- `providers.gemini.api_key` / `providers.gemini.model`: Google Gemini API key and model name. Default model is `gemini-2.5-flash-preview-09-2025`.
+- `providers.openrouter.api_key` / `providers.openrouter.model`: OpenRouter (https://openrouter.ai) API key and model slug, in `vendor/model-name` format (e.g. `openai/gpt-4o-mini`). Browse the full catalog at https://openrouter.ai/models.
+- `prompt_core_word`: Base instructions sent to the LLM. The add-on substitutes `{context}` and `{core_word}` and returns JSON with `Usage`, `UsageNotes`, and `Translation`. Shared across both providers.
+- `prompt_no_core_word`: Base instructions sent to the LLM. The add-on substitutes `{context}` only and returns JSON with `Usage`, `UsageNotes`, and `Translation`. Shared across both providers.
+
+Each provider keeps its own API key and model, so switching `provider` back and forth doesn't lose either one's settings.
 
 These values can also be changed from the add-on's Tools menu via **Gemini German Config**.
 

@@ -65,8 +65,51 @@ def ensure_icon_exists():
     return icon_path
 
 # -----------------------------------------------------------------------------
-# GEMINI API CLIENT (Background Safe)
+# LLM API CLIENTS (Background Safe)
 # -----------------------------------------------------------------------------
+
+PROVIDER_DISPLAY_NAMES = {"gemini": "Google Gemini", "openrouter": "OpenRouter"}
+
+
+def _post_json_request(url, headers, payload, provider_label):
+    """POSTs payload as JSON, returns the parsed top-level response dict.
+    Shared HTTPError/URLError/catch-all handling so each provider function
+    doesn't need to duplicate this scaffolding."""
+    try:
+        req = urllib.request.Request(url, data=json.dumps(payload).encode('utf-8'), headers=headers, method='POST')
+        with urllib.request.urlopen(req) as response:
+            return json.loads(response.read().decode('utf-8'))
+
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read().decode('utf-8')
+        except Exception:
+            pass
+        logger.error(f"HTTPError {e.code} calling {provider_label}: {body[:1000]}")
+        raise Exception(f"API HTTP Error {e.code}: {body[:300]}")
+
+    except urllib.error.URLError as e:
+        logger.error(f"URLError calling {provider_label}: {e.reason}")
+        raise Exception(f"Network error reaching {provider_label} API: {e.reason}")
+
+    except Exception as e:
+        logger.error(f"Unexpected error calling {provider_label}: {e}")
+        raise Exception(f"API Error: {e}")
+
+
+def _extract_json_from_text(raw_text, source_label):
+    """Strips ```json / ``` markdown fences and parses the result as JSON."""
+    raw_text = raw_text.replace("```json", "").replace("```", "").strip()
+    try:
+        return json.loads(raw_text)
+    except json.JSONDecodeError as je:
+        logger.error(
+            f"JSON parse failed for {source_label}: {je}. Raw text from model "
+            f"(first 1000 chars): {raw_text[:1000]}"
+        )
+        raise Exception(f"Could not parse model output as JSON: {je}")
+
 
 def call_gemini(prompt, model_name, api_key, max_output_tokens=None):
     """
@@ -80,7 +123,7 @@ def call_gemini(prompt, model_name, api_key, max_output_tokens=None):
     this varies and can change: https://ai.google.dev/gemini-api/docs/models
     """
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
-    
+
     headers = {
         "Content-Type": "application/json"
     }
@@ -99,61 +142,106 @@ def call_gemini(prompt, model_name, api_key, max_output_tokens=None):
         f"max_output_tokens={max_output_tokens}"
     )
 
-    try:
-        req = urllib.request.Request(url, data=json.dumps(data).encode('utf-8'), headers=headers, method='POST')
-        with urllib.request.urlopen(req) as response:
-            result = json.loads(response.read().decode('utf-8'))
+    result = _post_json_request(url, headers, data, "Gemini")
 
-            candidates = result.get('candidates', [])
-            if not candidates:
-                logger.warning(f"No candidates in Gemini response. Full response: {result}")
-                return None
+    candidates = result.get('candidates', [])
+    if not candidates:
+        logger.warning(f"No candidates in Gemini response. Full response: {result}")
+        return None
 
-            finish_reason = candidates[0].get('finishReason')
-            if finish_reason == 'MAX_TOKENS':
-                logger.error(
-                    f"Gemini response was TRUNCATED (finishReason=MAX_TOKENS). "
-                    f"max_output_tokens was {max_output_tokens}. The batch/prompt "
-                    f"was too large for this call -- reduce batch size or raise "
-                    f"max_output_tokens."
-                )
-                raise Exception(
-                    "Response truncated by model's output token limit (finishReason=MAX_TOKENS). "
-                    "Batch was too large for one call."
-                )
+    finish_reason = candidates[0].get('finishReason')
+    if finish_reason == 'MAX_TOKENS':
+        logger.error(
+            f"Gemini response was TRUNCATED (finishReason=MAX_TOKENS). "
+            f"max_output_tokens was {max_output_tokens}. The batch/prompt "
+            f"was too large for this call -- reduce batch size or raise "
+            f"max_output_tokens."
+        )
+        raise Exception(
+            "Response truncated by model's output token limit (finishReason=MAX_TOKENS). "
+            "Batch was too large for one call."
+        )
 
-            content_parts = candidates[0].get('content', {}).get('parts', [])
-            if not content_parts:
-                logger.warning(f"No content parts in Gemini candidate. Full candidate: {candidates[0]}")
-                return None
+    content_parts = candidates[0].get('content', {}).get('parts', [])
+    if not content_parts:
+        logger.warning(f"No content parts in Gemini candidate. Full candidate: {candidates[0]}")
+        return None
 
-            raw_text = content_parts[0].get('text', '')
-            raw_text = raw_text.replace("```json", "").replace("```", "").strip()
+    return _extract_json_from_text(content_parts[0].get('text', ''), "Gemini")
 
-            try:
-                return json.loads(raw_text)
-            except json.JSONDecodeError as je:
-                logger.error(
-                    f"JSON parse failed: {je}. Raw text from model (first 1000 chars): {raw_text[:1000]}"
-                )
-                raise Exception(f"Could not parse model output as JSON: {je}")
 
-    except urllib.error.HTTPError as e:
-        body = ""
-        try:
-            body = e.read().decode('utf-8')
-        except Exception:
-            pass
-        logger.error(f"HTTPError {e.code} calling Gemini: {body[:1000]}")
-        raise Exception(f"API HTTP Error {e.code}: {body[:300]}")
+def call_openrouter(prompt, model_name, api_key, max_output_tokens=None):
+    """
+    Calls OpenRouter's OpenAI-compatible Chat Completions API with the given prompt.
 
-    except urllib.error.URLError as e:
-        logger.error(f"URLError calling Gemini: {e.reason}")
-        raise Exception(f"Network error reaching Gemini API: {e.reason}")
+    response_format (JSON mode) is honored on a best-effort basis -- support
+    depends on whichever underlying model OpenRouter routes the request to.
+    A model that ignores it just returns non-JSON text, which surfaces as a
+    normal "could not parse as JSON" error below.
+    """
+    url = "https://openrouter.ai/api/v1/chat/completions"
 
-    except Exception as e:
-        logger.error(f"Unexpected error calling Gemini: {e}")
-        raise Exception(f"API Error: {e}")
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+    }
+
+    data = {
+        "model": model_name,
+        "messages": [{"role": "user", "content": prompt}],
+        "response_format": {"type": "json_object"},
+    }
+    if max_output_tokens:
+        data["max_tokens"] = max_output_tokens
+
+    logger.debug(
+        f"Calling OpenRouter model='{model_name}', prompt_len={len(prompt)}, "
+        f"max_output_tokens={max_output_tokens}"
+    )
+
+    result = _post_json_request(url, headers, data, "OpenRouter")
+
+    if result.get('error'):
+        logger.error(f"OpenRouter returned an error object: {result['error']}")
+        raise Exception(f"OpenRouter API error: {result['error']}")
+
+    choices = result.get('choices', [])
+    if not choices:
+        logger.warning(f"No choices in OpenRouter response. Full response: {result}")
+        return None
+
+    finish_reason = choices[0].get('finish_reason')
+    if finish_reason == 'length':
+        logger.error(
+            f"OpenRouter response was TRUNCATED (finish_reason=length). "
+            f"max_output_tokens was {max_output_tokens}. The batch/prompt "
+            f"was too large for this call -- reduce batch size or raise "
+            f"max_output_tokens."
+        )
+        raise Exception(
+            "Response truncated by model's output token limit (finish_reason=length). "
+            "Batch was too large for one call."
+        )
+
+    raw_text = choices[0].get('message', {}).get('content', '') or ''
+    return _extract_json_from_text(raw_text, "OpenRouter")
+
+
+def get_active_provider_settings(config):
+    """Returns (provider, api_key, model_name) for the currently active provider."""
+    provider = config.get("provider", "gemini")
+    provider_conf = config.get("providers", {}).get(provider, {})
+    return provider, provider_conf.get("api_key", ""), provider_conf.get("model", "")
+
+
+def call_llm(prompt, config, max_output_tokens=None):
+    """Dispatches to the active provider's API client."""
+    provider, api_key, model_name = get_active_provider_settings(config)
+    if provider == "gemini":
+        return call_gemini(prompt, model_name, api_key, max_output_tokens=max_output_tokens)
+    if provider == "openrouter":
+        return call_openrouter(prompt, model_name, api_key, max_output_tokens=max_output_tokens)
+    raise Exception(f"Unknown provider: {provider!r}")
 
 # -----------------------------------------------------------------------------
 # LOGIC HELPER: PROMPT BUILDER
@@ -211,11 +299,12 @@ def split_prompt_template(template):
 
 def on_editor_btn_click(editor):
     config = get_config()
-    api_key = config.get("api_key")
+    provider, api_key, model_name = get_active_provider_settings(config)
+    provider_display = PROVIDER_DISPLAY_NAMES.get(provider, provider)
 
     if not api_key:
-        logger.warning("Editor button clicked but no API key configured.")
-        showWarning("Please configure your Gemini API Key first.")
+        logger.warning(f"Editor button clicked but no {provider_display} API key configured.")
+        showWarning(f"Please configure your {provider_display} API Key first.")
         return
 
     note = editor.note
@@ -226,21 +315,20 @@ def on_editor_btn_click(editor):
 
     context = note['Context']
     core_word = note['CoreWord']
-    model_name = config.get("model")
 
-    logger.debug(f"Processing single note nid={note.id}, core_word='{core_word}'")
+    logger.debug(f"Processing single note nid={note.id}, core_word='{core_word}', provider={provider}")
 
     def background_op(col):
         prompt = build_prompt_for_note_data(context, core_word, config)
         if not prompt:
             return None
 
-        return call_gemini(prompt, model_name, api_key, max_output_tokens=65536)
+        return call_llm(prompt, config, max_output_tokens=65536)
 
     def on_success(result):
         if not result:
             logger.warning(f"Empty/None result for nid={note.id}.")
-            tooltip("Gemini couldn't process this note (Empty context?).")
+            tooltip(f"{provider_display} couldn't process this note (Empty context?).")
             return
 
         updated = False
@@ -248,10 +336,10 @@ def on_editor_btn_click(editor):
         if 'Usage' in result:
             note['Usage'] = result['Usage']
             updated = True
-        if 'UsageNotes' in result: 
+        if 'UsageNotes' in result:
             note['UsageNotes'] = result['UsageNotes']
             updated = True
-        if 'Translation' in result: 
+        if 'Translation' in result:
             note['Translation'] = result['Translation']
             updated = True
 
@@ -262,13 +350,13 @@ def on_editor_btn_click(editor):
         if updated:
             mw.col.update_note(note)
             editor.loadNoteKeepingFocus()
-            tooltip("Fields filled by Gemini!")
+            tooltip(f"Fields filled by {provider_display}!")
         else:
             logger.warning(f"No recognized keys in model response for nid={note.id}. Full response: {result}")
 
     def on_failure(exc):
         logger.error(f"Failed processing nid={note.id}: {exc}")
-        showWarning(f"Gemini request failed:\n\n{exc}\n\nSee gemini_addon.log in the add-on folder for details.")
+        showWarning(f"{provider_display} request failed:\n\n{exc}\n\nSee gemini_addon.log in the add-on folder for details.")
 
     def on_save_completed():
         op = QueryOp(
@@ -277,7 +365,7 @@ def on_editor_btn_click(editor):
             success=on_success
         )
         op.failure(on_failure)
-        op.with_progress("Gemini is thinking...").run_in_background()
+        op.with_progress(f"{provider_display} is thinking...").run_in_background()
 
     editor.saveNow(on_save_completed)
 
@@ -301,13 +389,13 @@ def process_notes(browser, nids):
         return
 
     config = get_config()
-    api_key = config.get("api_key")
+    provider, api_key, model_name = get_active_provider_settings(config)
+    provider_display = PROVIDER_DISPLAY_NAMES.get(provider, provider)
     if not api_key:
-        logger.warning("Batch process triggered but no API key configured.")
-        showWarning("Configure API Key first.")
+        logger.warning(f"Batch process triggered but no {provider_display} API key configured.")
+        showWarning(f"Configure your {provider_display} API Key first.")
         return
-    
-    model_name = config.get("model")
+
     BATCH_SIZE = 100
     
     CONTEXT_LENGTH_WARN_THRESHOLD = 2000  # characters
@@ -343,7 +431,10 @@ def process_notes(browser, nids):
         tooltip(f"No '{NOTE_TYPE_NAME}' notes selected.")
         return
 
-    logger.debug(f"Starting batch process for {len(notes_data)} notes, model='{model_name}', batch_size={BATCH_SIZE}")
+    logger.debug(
+        f"Starting batch process for {len(notes_data)} notes, provider={provider}, "
+        f"model='{model_name}', batch_size={BATCH_SIZE}"
+    )
 
     def background_op(col):
         results = []
@@ -420,7 +511,7 @@ def process_notes(browser, nids):
 
             for attempt in range(1, SAME_SIZE_ATTEMPTS + 1):
                 try:
-                    response = call_gemini(batch_prompt, model_name, api_key, max_output_tokens=MAX_OUTPUT_TOKENS)
+                    response = call_llm(batch_prompt, config, max_output_tokens=MAX_OUTPUT_TOKENS)
 
                     if not isinstance(response, list):
                         raise Exception(
@@ -569,32 +660,90 @@ def process_notes(browser, nids):
         success=on_success
     )
     op.failure(on_failure)
-    op.with_progress("Processing notes with Gemini...").run_in_background()
+    op.with_progress(f"Processing notes with {provider_display}...").run_in_background()
 
 # -----------------------------------------------------------------------------
 # SETTINGS & HOOKS
 # -----------------------------------------------------------------------------
 
+MODEL_PRESETS = {
+    "gemini": [
+        "gemini-2.5-flash-preview-09-2025",
+        "gemini-2.5-flash",
+        "gemini-2.5-pro",
+        "gemini-2.0-flash",
+    ],
+    "openrouter": [
+        "openai/gpt-4o-mini",
+        "openai/gpt-4o",
+        "google/gemini-2.5-flash",
+        "anthropic/claude-3.5-sonnet",
+        "deepseek/deepseek-chat",
+    ],
+}
+
+
 class ConfigDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Gemini German Add-on Settings")
-        self.resize(600, 500)
+        self.resize(600, 560)
         self.conf = get_config()
         self.setup_ui()
 
+    def _build_provider_page(self, provider):
+        provider_conf = self.conf.get("providers", {}).get(provider, {})
+        display_name = PROVIDER_DISPLAY_NAMES[provider]
+
+        page = QWidget()
+        page_layout = QVBoxLayout()
+        page_layout.setContentsMargins(0, 0, 0, 0)
+
+        page_layout.addWidget(QLabel(f"{display_name} API Key:"))
+        api_key_input = QLineEdit()
+        api_key_input.setEchoMode(QLineEdit.EchoMode.Password)
+        api_key_input.setText(provider_conf.get("api_key", ""))
+        page_layout.addWidget(api_key_input)
+
+        page_layout.addWidget(QLabel("Model:"))
+        model_combo = QComboBox()
+        model_combo.setEditable(True)
+        model_combo.addItems(MODEL_PRESETS[provider])
+        current_model = provider_conf.get("model", "")
+        if current_model:
+            index = model_combo.findText(current_model)
+            if index >= 0:
+                model_combo.setCurrentIndex(index)
+            else:
+                model_combo.setCurrentText(current_model)
+        page_layout.addWidget(model_combo)
+
+        page_layout.addStretch()
+        page.setLayout(page_layout)
+        return page, api_key_input, model_combo
+
     def setup_ui(self):
         layout = QVBoxLayout()
-        layout.addWidget(QLabel("Google Gemini API Key:"))
-        self.api_key_input = QLineEdit()
-        self.api_key_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self.api_key_input.setText(self.conf.get("api_key", ""))
-        layout.addWidget(self.api_key_input)
 
-        layout.addWidget(QLabel("Model Name:"))
-        self.model_input = QLineEdit()
-        self.model_input.setText(self.conf.get("model", "gemini-2.5-flash-preview-09-2025"))
-        layout.addWidget(self.model_input)
+        layout.addWidget(QLabel("LLM Provider:"))
+        self.provider_combo = QComboBox()
+        for provider, display_name in PROVIDER_DISPLAY_NAMES.items():
+            self.provider_combo.addItem(display_name, provider)
+        layout.addWidget(self.provider_combo)
+
+        self.provider_stack = QStackedWidget()
+        gemini_page, self.gemini_api_key_input, self.gemini_model_combo = self._build_provider_page("gemini")
+        openrouter_page, self.openrouter_api_key_input, self.openrouter_model_combo = self._build_provider_page("openrouter")
+        self.provider_stack.addWidget(gemini_page)
+        self.provider_stack.addWidget(openrouter_page)
+        layout.addWidget(self.provider_stack)
+
+        self.provider_combo.currentIndexChanged.connect(self.provider_stack.setCurrentIndex)
+        active_provider = self.conf.get("provider", "gemini")
+        active_index = self.provider_combo.findData(active_provider)
+        if active_index >= 0:
+            self.provider_combo.setCurrentIndex(active_index)
+            self.provider_stack.setCurrentIndex(active_index)
 
         hint = QLabel(
             "Tip: whichever line(s) contain {context} / {core_word} are treated as the "
@@ -609,11 +758,11 @@ class ConfigDialog(QDialog):
         self.prompt_core_edit = QTextEdit()
         self.prompt_core_edit.setText(self.conf.get("prompt_core_word", ""))
         tabs.addTab(self.prompt_core_edit, "Prompt (With CoreWord)")
-        
+
         self.prompt_no_core_edit = QTextEdit()
         self.prompt_no_core_edit.setText(self.conf.get("prompt_no_core_word", ""))
         tabs.addTab(self.prompt_no_core_edit, "Prompt (Empty CoreWord)")
-        
+
         layout.addWidget(tabs)
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         btns.accepted.connect(self.accept)
@@ -622,12 +771,18 @@ class ConfigDialog(QDialog):
         self.setLayout(layout)
 
     def accept(self):
-        self.conf["api_key"] = self.api_key_input.text().strip()
-        self.conf["model"] = self.model_input.text().strip()
+        self.conf["provider"] = self.provider_combo.currentData()
+        self.conf.setdefault("providers", {})
+        self.conf["providers"].setdefault("gemini", {})
+        self.conf["providers"].setdefault("openrouter", {})
+        self.conf["providers"]["gemini"]["api_key"] = self.gemini_api_key_input.text().strip()
+        self.conf["providers"]["gemini"]["model"] = self.gemini_model_combo.currentText().strip()
+        self.conf["providers"]["openrouter"]["api_key"] = self.openrouter_api_key_input.text().strip()
+        self.conf["providers"]["openrouter"]["model"] = self.openrouter_model_combo.currentText().strip()
         self.conf["prompt_core_word"] = self.prompt_core_edit.toPlainText()
         self.conf["prompt_no_core_word"] = self.prompt_no_core_edit.toPlainText()
         write_config(self.conf)
-        logger.debug("Config updated via settings dialog.")
+        logger.debug(f"Config updated via settings dialog (active provider: {self.conf['provider']}).")
         super().accept()
 
 def open_settings():
