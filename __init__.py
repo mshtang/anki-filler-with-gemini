@@ -1,4 +1,5 @@
 import json
+import re
 import urllib.request
 import urllib.error
 import os
@@ -47,56 +48,6 @@ def get_config():
 
 def write_config(conf):
     mw.addonManager.writeConfig(__name__, conf)
-
-import re as _re
-
-_QUOTE_PAIRS = [
-    ("»", "«"),
-    ("„", "\u201c"),  # „ ... " (German low-high double quotes)
-]
-
-_EDGE_PUNCT_CLASS = r"[\s.,;:!?\-–—'\"«»„\u201c\u2018\u2019]"
-_LEADING_PUNCT = _re.compile(r"^" + _EDGE_PUNCT_CLASS + r"+")
-_TRAILING_PUNCT = _re.compile(_EDGE_PUNCT_CLASS + r"+$")
-_LETTER = _re.compile(r"[^\W\d_]", _re.UNICODE)  # any Unicode letter
-
-
-def clean_context(text):
-    if not text:
-        return text
-
-    orphan_positions = set()
-
-    for opener, closer in _QUOTE_PAIRS:
-        stack = []
-        for i, ch in enumerate(text):
-            if ch == opener:
-                stack.append(i)
-            elif ch == closer:
-                if stack:
-                    stack.pop()  # matched pair, keep both
-                else:
-                    orphan_positions.add(i)  # closer with nothing open: orphan
-        orphan_positions.update(stack)
-
-    if not orphan_positions:
-        return text.strip()
-    
-    letter_matches = list(_LETTER.finditer(text))
-    first_letter_idx = letter_matches[0].start() if letter_matches else len(text)
-    last_letter_idx = letter_matches[-1].start() if letter_matches else -1
-
-    leading_has_orphan = any(i < first_letter_idx for i in orphan_positions)
-    trailing_has_orphan = any(i > last_letter_idx for i in orphan_positions)
-
-    cleaned = "".join(ch for i, ch in enumerate(text) if i not in orphan_positions)
-
-    if leading_has_orphan:
-        cleaned = _LEADING_PUNCT.sub("", cleaned)
-    if trailing_has_orphan:
-        cleaned = _TRAILING_PUNCT.sub("", cleaned)
-
-    return cleaned.strip()
 
 # -----------------------------------------------------------------------------
 # ICON GENERATION
@@ -226,6 +177,34 @@ def build_prompt_for_note_data(context, core_word, config):
             return None
         return prompt_template.replace("{context}", context)
 
+_PLACEHOLDER_RE = re.compile(r"\{context\}|\{core_word\}")
+
+
+def split_prompt_template(template):
+    """
+    Splits a configured prompt template into the static instructions (identical
+    for every note) and the short per-item block holding the {context}/
+    {core_word} placeholders.
+
+    Used for batch requests: with a single template, build_prompt_for_note_data
+    would render the full instructions (which can be thousands of characters)
+    once per note in the chunk, so a 100-note batch could repeat the same
+    instructions 100 times. Splitting lets the batch prompt state the
+    instructions once per template and follow with just the short per-item
+    blocks. Returns (rules_text, None) if no placeholder is found, signaling
+    callers that the template can't be split.
+    """
+    lines = template.split("\n")
+    placeholder_lines = [i for i, line in enumerate(lines) if _PLACEHOLDER_RE.search(line)]
+    if not placeholder_lines:
+        return template.strip(), None
+
+    start, end = placeholder_lines[0], placeholder_lines[-1]
+    item_template = "\n".join(lines[start:end + 1]).strip()
+    rules_template = "\n".join(lines[:start] + lines[end + 1:]).strip()
+    rules_template = re.sub(r"\n{3,}", "\n\n", rules_template)
+    return rules_template, item_template
+
 # -----------------------------------------------------------------------------
 # EDITOR BUTTON LOGIC (Async)
 # -----------------------------------------------------------------------------
@@ -245,23 +224,17 @@ def on_editor_btn_click(editor):
         tooltip(f"Not a '{NOTE_TYPE_NAME}' note type.")
         return
 
-    raw_context = note['Context']
+    context = note['Context']
     core_word = note['CoreWord']
     model_name = config.get("model")
 
-    clean_ctx = clean_context(raw_context)
-    context_unchanged = (raw_context.strip() == clean_ctx)
-
-    logger.debug(
-        f"Processing single note nid={note.id}, core_word='{core_word}', "
-        f"context_unchanged={context_unchanged}"
-    )
+    logger.debug(f"Processing single note nid={note.id}, core_word='{core_word}'")
 
     def background_op(col):
-        prompt = build_prompt_for_note_data(clean_ctx, core_word, config)
+        prompt = build_prompt_for_note_data(context, core_word, config)
         if not prompt:
             return None
-        
+
         return call_gemini(prompt, model_name, api_key, max_output_tokens=65536)
 
     def on_success(result):
@@ -272,18 +245,7 @@ def on_editor_btn_click(editor):
 
         updated = False
 
-        if 'CleanContext' in note:
-            note['CleanContext'] = clean_ctx
-            if context_unchanged:
-                note['Context'] = ""
-            updated = True
-        else:
-            logger.warning(
-                f"Note type '{NOTE_TYPE_NAME}' has no 'CleanContext' field. "
-                f"Add it via Tools > Manage Note Types > {NOTE_TYPE_NAME} > Fields."
-            )
-
-        if 'Usage' in result: 
+        if 'Usage' in result:
             note['Usage'] = result['Usage']
             updated = True
         if 'UsageNotes' in result: 
@@ -365,12 +327,9 @@ def process_notes(browser, nids):
                     f"manually. First 200 chars: {raw_context[:200]!r}"
                 )
 
-            clean_ctx = clean_context(raw_context)
             notes_data.append({
                 "nid": nid,
                 "context": raw_context,
-                "clean_context": clean_ctx,
-                "context_unchanged": (raw_context.strip() == clean_ctx),
                 "core_word": note['CoreWord']
             })
         else:
@@ -384,8 +343,6 @@ def process_notes(browser, nids):
         tooltip(f"No '{NOTE_TYPE_NAME}' notes selected.")
         return
 
-    notes_data_by_nid = {item["nid"]: item for item in notes_data}
-
     logger.debug(f"Starting batch process for {len(notes_data)} notes, model='{model_name}', batch_size={BATCH_SIZE}")
 
     def background_op(col):
@@ -395,6 +352,12 @@ def process_notes(browser, nids):
         total_batches = (len(notes_data) + BATCH_SIZE - 1) // BATCH_SIZE
 
         MAX_OUTPUT_TOKENS = 65536
+
+        # Split each configured template once (not per note) into its static
+        # instructions and its short per-item block, so the batch prompt can
+        # state the instructions once per template instead of once per note.
+        core_rules, core_item_tmpl = split_prompt_template(config.get("prompt_core_word") or "")
+        no_core_rules, no_core_item_tmpl = split_prompt_template(config.get("prompt_no_core_word") or "")
 
         def build_chunk_prompt(chunk):
             """Builds the batch prompt for a chunk, returns (prompt, included_nids)."""
@@ -410,14 +373,39 @@ def process_notes(browser, nids):
                 "for valid JSON and is a common source of errors, so double check it carefully to make sure the json is **valid**.\n"
                 "Do not output markdown.\n\n"
             )
+
             included_nids = []
-            for item in chunk:
-                p = build_prompt_for_note_data(item['clean_context'], item['core_word'], config)
-                if p:
-                    batch_prompt += f"--- ITEM id={item['nid']} ---\n{p}\n\n"
+            groups = (
+                ("items WITH a CoreWord", "prompt_core_word", core_rules, core_item_tmpl,
+                 [item for item in chunk if item['core_word'].strip()]),
+                ("items WITHOUT a CoreWord", "prompt_no_core_word", no_core_rules, no_core_item_tmpl,
+                 [item for item in chunk if not item['core_word'].strip()]),
+            )
+            for label, config_key, rules, item_tmpl, group_items in groups:
+                if not group_items:
+                    continue
+                if not item_tmpl:
+                    logger.error(
+                        f"Config key '{config_key}' is missing, empty, or has no '{{context}}' "
+                        f"placeholder; skipping {len(group_items)} {label}."
+                    )
+                    continue
+
+                batch_prompt += (
+                    f"=== INSTRUCTIONS FOR {label.upper()} "
+                    f"(apply to every item below, until the next INSTRUCTIONS section) ===\n"
+                    f"{rules}\n\n"
+                )
+                for item in group_items:
+                    if not item['context'].strip():
+                        logger.warning(f"nid={item['nid']}: skipped (empty context), not sent to model.")
+                        continue
+                    rendered = item_tmpl.replace("{context}", item['context'])
+                    if item['core_word'].strip():
+                        rendered = rendered.replace("{core_word}", item['core_word'])
+                    batch_prompt += f"--- ITEM id={item['nid']} ---\n{rendered}\n\n"
                     included_nids.append(item['nid'])
-                else:
-                    logger.warning(f"nid={item['nid']}: skipped (empty context), not sent to model.")
+
             return batch_prompt, included_nids
 
         def process_chunk(chunk, depth=0):
@@ -488,7 +476,7 @@ def process_notes(browser, nids):
             e = last_exception
             if len(chunk) <= 1:
                 nid = chunk[0]['nid']
-                context_len = len(chunk[0]['clean_context'])
+                context_len = len(chunk[0]['context'])
                 logger.error(
                     f"{indent}nid={nid} failed even alone after {SAME_SIZE_ATTEMPTS} attempts "
                     f"(context length {context_len} chars): {e}. This note likely needs manual "
@@ -536,22 +524,8 @@ def process_notes(browser, nids):
                 data = item["data"]
 
                 changed = False
-                
-                prep_info = notes_data_by_nid.get(item["nid"])
-                if prep_info is not None:
-                    if 'CleanContext' in note:
-                        note['CleanContext'] = prep_info['clean_context']
-                        if prep_info['context_unchanged']:
-                            note['Context'] = ""
-                        changed = True
-                    else:
-                        logger.warning(
-                            f"nid={item['nid']}: note type '{NOTE_TYPE_NAME}' has no 'CleanContext' field."
-                        )
-                else:
-                    logger.warning(f"nid={item['nid']}: no prep info found; skipping Context/CleanContext update.")
 
-                if 'Usage' in data: 
+                if 'Usage' in data:
                     note['Usage'] = data['Usage']
                     changed = True
                 if 'UsageNotes' in data: 
@@ -621,6 +595,15 @@ class ConfigDialog(QDialog):
         self.model_input = QLineEdit()
         self.model_input.setText(self.conf.get("model", "gemini-2.5-flash-preview-09-2025"))
         layout.addWidget(self.model_input)
+
+        hint = QLabel(
+            "Tip: whichever line(s) contain {context} / {core_word} are treated as the "
+            "per-note data. In batch mode, everything else in the prompt (the instructions) "
+            "is sent once per batch instead of once per note, so keep {context} and "
+            "{core_word} together on their own line(s), separate from the instructions."
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
 
         tabs = QTabWidget()
         self.prompt_core_edit = QTextEdit()
