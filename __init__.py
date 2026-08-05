@@ -718,7 +718,6 @@ class ConfigDialog(QDialog):
                 model_combo.setCurrentText(current_model)
         page_layout.addWidget(model_combo)
 
-        page_layout.addStretch()
         page.setLayout(page_layout)
         return page, api_key_input, model_combo
 
