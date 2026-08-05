@@ -4,6 +4,7 @@ import urllib.request
 import urllib.error
 import os
 import logging
+import datetime
 from aqt import mw, gui_hooks
 from aqt.utils import showInfo, showWarning, tooltip
 from aqt.qt import *
@@ -375,7 +376,7 @@ def add_editor_button(buttons, editor):
         icon=icon_path,  
         cmd="gemini_fill", 
         func=lambda editor=editor: on_editor_btn_click(editor),
-        tip="Fill German Fields with Gemini",
+        tip="Fill German Fields with LLM",
         label=None 
     )
     buttons.append(b)
@@ -384,20 +385,9 @@ def add_editor_button(buttons, editor):
 # BATCH LOGIC (Async)
 # -----------------------------------------------------------------------------
 
-def process_notes(browser, nids):
-    if not mw.col:
-        return
-
-    config = get_config()
-    provider, api_key, model_name = get_active_provider_settings(config)
-    provider_display = PROVIDER_DISPLAY_NAMES.get(provider, provider)
-    if not api_key:
-        logger.warning(f"Batch process triggered but no {provider_display} API key configured.")
-        showWarning(f"Configure your {provider_display} API Key first.")
-        return
-
-    BATCH_SIZE = 100
-    
+def collect_notes_data(nids):
+    """Reads Context/CoreWord for each selected note, skipping non-matching note types.
+    Shared by the real batch run and debug mode so both operate on the exact same input."""
     CONTEXT_LENGTH_WARN_THRESHOLD = 2000  # characters
 
     notes_data = []
@@ -426,6 +416,85 @@ def process_notes(browser, nids):
     if skipped_wrong_type:
         logger.debug(f"Skipped {skipped_wrong_type} selected notes that are not '{NOTE_TYPE_NAME}' note type.")
 
+    return notes_data
+
+
+def build_chunk_prompt(chunk, config):
+    """
+    Builds the batch prompt for a chunk of notes_data items, returns (prompt, included_nids).
+    Shared by the real batch run and debug mode's prompt dump, so the file debug mode saves
+    is exactly what would have been sent to the model.
+    """
+    # Split each configured template once (not per note) into its static
+    # instructions and its short per-item block, so the batch prompt can
+    # state the instructions once per template instead of once per note.
+    core_rules, core_item_tmpl = split_prompt_template(config.get("prompt_core_word") or "")
+    no_core_rules, no_core_item_tmpl = split_prompt_template(config.get("prompt_no_core_word") or "")
+
+    batch_prompt = (
+        "You are a helpful assistant processing a batch of flashcards.\n"
+        "Each item below is tagged with an 'id'. For each item, produce one JSON object "
+        "with an 'id' field matching the item's id, plus the requested fields.\n"
+        "OUTPUT FORMAT: Return a single JSON ARRAY of these objects. The array does not "
+        "need to preserve input order, but every object MUST include the correct 'id'.\n"
+        "The source sentences may be from dialogue-heavy fiction and contain quoted "
+        "speech. Any literal double-quote character that appears inside a JSON string value "
+        "(e.g. quoted dialogue within a Translation) MUST be escaped as \\\" -- this is required "
+        "for valid JSON and is a common source of errors, so double check it carefully to make sure the json is **valid**.\n"
+        "Do not output markdown.\n\n"
+    )
+
+    included_nids = []
+    groups = (
+        ("items WITH a CoreWord", "prompt_core_word", core_rules, core_item_tmpl,
+         [item for item in chunk if item['core_word'].strip()]),
+        ("items WITHOUT a CoreWord", "prompt_no_core_word", no_core_rules, no_core_item_tmpl,
+         [item for item in chunk if not item['core_word'].strip()]),
+    )
+    for label, config_key, rules, item_tmpl, group_items in groups:
+        if not group_items:
+            continue
+        if not item_tmpl:
+            logger.error(
+                f"Config key '{config_key}' is missing, empty, or has no '{{context}}' "
+                f"placeholder; skipping {len(group_items)} {label}."
+            )
+            continue
+
+        batch_prompt += (
+            f"=== INSTRUCTIONS FOR {label.upper()} "
+            f"(apply to every item below, until the next INSTRUCTIONS section) ===\n"
+            f"{rules}\n\n"
+        )
+        for item in group_items:
+            if not item['context'].strip():
+                logger.warning(f"nid={item['nid']}: skipped (empty context), not sent to model.")
+                continue
+            rendered = item_tmpl.replace("{context}", item['context'])
+            if item['core_word'].strip():
+                rendered = rendered.replace("{core_word}", item['core_word'])
+            batch_prompt += f"--- ITEM id={item['nid']} ---\n{rendered}\n\n"
+            included_nids.append(item['nid'])
+
+    return batch_prompt, included_nids
+
+
+def process_notes(browser, nids):
+    if not mw.col:
+        return
+
+    config = get_config()
+    provider, api_key, model_name = get_active_provider_settings(config)
+    provider_display = PROVIDER_DISPLAY_NAMES.get(provider, provider)
+    if not api_key:
+        logger.warning(f"Batch process triggered but no {provider_display} API key configured.")
+        showWarning(f"Configure your {provider_display} API Key first.")
+        return
+
+    BATCH_SIZE = 100
+
+    notes_data = collect_notes_data(nids)
+
     if not notes_data:
         logger.warning(f"Batch process: no '{NOTE_TYPE_NAME}' notes found in selection.")
         tooltip(f"No '{NOTE_TYPE_NAME}' notes selected.")
@@ -444,64 +513,9 @@ def process_notes(browser, nids):
 
         MAX_OUTPUT_TOKENS = 65536
 
-        # Split each configured template once (not per note) into its static
-        # instructions and its short per-item block, so the batch prompt can
-        # state the instructions once per template instead of once per note.
-        core_rules, core_item_tmpl = split_prompt_template(config.get("prompt_core_word") or "")
-        no_core_rules, no_core_item_tmpl = split_prompt_template(config.get("prompt_no_core_word") or "")
-
-        def build_chunk_prompt(chunk):
-            """Builds the batch prompt for a chunk, returns (prompt, included_nids)."""
-            batch_prompt = (
-                "You are a helpful assistant processing a batch of flashcards.\n"
-                "Each item below is tagged with an 'id'. For each item, produce one JSON object "
-                "with an 'id' field matching the item's id, plus the requested fields.\n"
-                "OUTPUT FORMAT: Return a single JSON ARRAY of these objects. The array does not "
-                "need to preserve input order, but every object MUST include the correct 'id'.\n"
-                "The source sentences may be from dialogue-heavy fiction and contain quoted "
-                "speech. Any literal double-quote character that appears inside a JSON string value "
-                "(e.g. quoted dialogue within a Translation) MUST be escaped as \\\" -- this is required "
-                "for valid JSON and is a common source of errors, so double check it carefully to make sure the json is **valid**.\n"
-                "Do not output markdown.\n\n"
-            )
-
-            included_nids = []
-            groups = (
-                ("items WITH a CoreWord", "prompt_core_word", core_rules, core_item_tmpl,
-                 [item for item in chunk if item['core_word'].strip()]),
-                ("items WITHOUT a CoreWord", "prompt_no_core_word", no_core_rules, no_core_item_tmpl,
-                 [item for item in chunk if not item['core_word'].strip()]),
-            )
-            for label, config_key, rules, item_tmpl, group_items in groups:
-                if not group_items:
-                    continue
-                if not item_tmpl:
-                    logger.error(
-                        f"Config key '{config_key}' is missing, empty, or has no '{{context}}' "
-                        f"placeholder; skipping {len(group_items)} {label}."
-                    )
-                    continue
-
-                batch_prompt += (
-                    f"=== INSTRUCTIONS FOR {label.upper()} "
-                    f"(apply to every item below, until the next INSTRUCTIONS section) ===\n"
-                    f"{rules}\n\n"
-                )
-                for item in group_items:
-                    if not item['context'].strip():
-                        logger.warning(f"nid={item['nid']}: skipped (empty context), not sent to model.")
-                        continue
-                    rendered = item_tmpl.replace("{context}", item['context'])
-                    if item['core_word'].strip():
-                        rendered = rendered.replace("{core_word}", item['core_word'])
-                    batch_prompt += f"--- ITEM id={item['nid']} ---\n{rendered}\n\n"
-                    included_nids.append(item['nid'])
-
-            return batch_prompt, included_nids
-
         def process_chunk(chunk, depth=0):
             indent = "  " * depth
-            batch_prompt, included_nids = build_chunk_prompt(chunk)
+            batch_prompt, included_nids = build_chunk_prompt(chunk, config)
 
             if not included_nids:
                 return [], 0
@@ -668,10 +682,8 @@ def process_notes(browser, nids):
 
 MODEL_PRESETS = {
     "gemini": [
-        "gemini-2.5-flash-preview-09-2025",
-        "gemini-2.5-flash",
-        "gemini-2.5-pro",
-        "gemini-2.0-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
     ],
     "openrouter": [
         "openai/gpt-4o-mini",
@@ -686,7 +698,7 @@ MODEL_PRESETS = {
 class ConfigDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Gemini German Add-on Settings")
+        self.setWindowTitle("LLM German Add-on Settings")
         self.resize(600, 560)
         self.conf = get_config()
         self.setup_ui()
@@ -763,6 +775,13 @@ class ConfigDialog(QDialog):
         tabs.addTab(self.prompt_no_core_edit, "Prompt (Empty CoreWord)")
 
         layout.addWidget(tabs)
+
+        self.debug_mode_checkbox = QCheckBox(
+            "Debug mode (context menu saves the prompt to a file instead of calling the LLM)"
+        )
+        self.debug_mode_checkbox.setChecked(self.conf.get("debug_mode", False))
+        layout.addWidget(self.debug_mode_checkbox)
+
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
@@ -780,22 +799,81 @@ class ConfigDialog(QDialog):
         self.conf["providers"]["openrouter"]["model"] = self.openrouter_model_combo.currentText().strip()
         self.conf["prompt_core_word"] = self.prompt_core_edit.toPlainText()
         self.conf["prompt_no_core_word"] = self.prompt_no_core_edit.toPlainText()
+        self.conf["debug_mode"] = self.debug_mode_checkbox.isChecked()
         write_config(self.conf)
-        logger.debug(f"Config updated via settings dialog (active provider: {self.conf['provider']}).")
+        logger.debug(
+            f"Config updated via settings dialog (active provider: {self.conf['provider']}, "
+            f"debug_mode={self.conf['debug_mode']})."
+        )
         super().accept()
 
 def open_settings():
     mw.gemini_config = ConfigDialog(mw)
     mw.gemini_config.show()
 
+# -----------------------------------------------------------------------------
+# DEBUG MODE
+# -----------------------------------------------------------------------------
+
+DEBUG_PROMPTS_DIR = os.path.join(ADDON_DIR, "debug_prompts")
+
+
+def debug_dump_prompts(browser, nids):
+    """Builds the same batch prompt(s) process_notes would send, but writes them
+    to a local file instead of calling the LLM."""
+    if not mw.col:
+        return
+
+    config = get_config()
+    notes_data = collect_notes_data(nids)
+
+    if not notes_data:
+        logger.warning(f"Debug mode: no '{NOTE_TYPE_NAME}' notes found in selection.")
+        tooltip(f"No '{NOTE_TYPE_NAME}' notes selected.")
+        return
+
+    BATCH_SIZE = 100
+    total_batches = (len(notes_data) + BATCH_SIZE - 1) // BATCH_SIZE
+    prompt_blocks = []
+    for i in range(0, len(notes_data), BATCH_SIZE):
+        chunk = notes_data[i:i + BATCH_SIZE]
+        prompt, included_nids = build_chunk_prompt(chunk, config)
+        if not included_nids:
+            continue
+        batch_num = i // BATCH_SIZE + 1
+        header = f"===== BATCH {batch_num}/{total_batches} ({len(included_nids)} notes) =====\n"
+        prompt_blocks.append(header + prompt)
+
+    if not prompt_blocks:
+        logger.warning("Debug mode: nothing to save (all selected notes have empty Context).")
+        tooltip("Nothing to save (selected notes have empty Context).")
+        return
+
+    os.makedirs(DEBUG_PROMPTS_DIR, exist_ok=True)
+    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    file_path = os.path.join(DEBUG_PROMPTS_DIR, f"prompt_{timestamp}.txt")
+
+    with open(file_path, "w", encoding="utf-8") as f:
+        f.write("\n\n".join(prompt_blocks))
+
+    logger.debug(
+        f"Debug mode: saved {len(prompt_blocks)} batch prompt(s) for {len(notes_data)} notes to {file_path}"
+    )
+    tooltip(f"Debug mode: prompt saved to {file_path}")
+
 def on_browser_context_menu(browser, menu):
     nids = browser.selectedNotes()
     if not nids: return
-    action = menu.addAction("Fill German Fields with Gemini")
-    action.triggered.connect(lambda _, b=browser, n=nids: process_notes(b, n))
+    config = get_config()
+    if config.get("debug_mode", False):
+        action = menu.addAction("Fill German Fields with LLM (debug)")
+        action.triggered.connect(lambda _, b=browser, n=nids: debug_dump_prompts(b, n))
+    else:
+        action = menu.addAction("Fill German Fields with LLM")
+        action.triggered.connect(lambda _, b=browser, n=nids: process_notes(b, n))
 
 # Hooks
-action = QAction("Gemini German Config", mw)
+action = QAction("LLM German Config", mw)
 action.triggered.connect(open_settings)
 mw.form.menuTools.addAction(action)
 
